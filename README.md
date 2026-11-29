@@ -21,7 +21,7 @@
 <br>
 
 <p align="center">
-  <img src="docs/screenshots/02-listening.png" width="100%" alt="Hue listening: a green fluid field with live meters for pitch, warmth and arousal.">
+  <img src="docs/readme/demo.gif" width="100%" alt="Hue painting a live track as a moving fluid field of colour.">
 </p>
 
 <table>
