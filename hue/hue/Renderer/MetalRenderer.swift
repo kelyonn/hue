@@ -1,5 +1,8 @@
 import MetalKit
 import simd
+import CoreMedia
+import QuartzCore
+import AppKit
 
 // MARK: - MetalRenderer
 
@@ -220,6 +223,11 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
 
         let elapsed = Float(Date().timeIntervalSince(startTime))
 
+        // Read before the features: the capture stamp is set after the
+        // processor consumes a buffer, so this can only be older than what
+        // updateAudioBuffer() sees, never newer (errs toward more latency).
+        let capturePTS = PerfProbe.shared.enabled ? PerfProbe.shared.captureForFrame() : 0
+
         // ── Update all GPU buffers ──
         updateAudioBuffer()
         updateUniformsBuffer(viewportSize: view.drawableSize, time: elapsed)
@@ -243,6 +251,12 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
 
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6)
             encoder.endEncoding()
+        }
+
+        let probe = PerfProbe.shared
+        if probe.enabled {
+            drawable.addPresentedHandler { d in probe.notePresented(d.presentedTime, capturePTS: capturePTS) }
+            commandBuffer.addCompletedHandler { cb in probe.noteGPU(cb) }
         }
 
         commandBuffer.present(drawable)
@@ -311,5 +325,128 @@ final class MetalRenderer: NSObject, MTKViewDelegate {
             mode: Float(mode)
         )
         memcpy(fieldUniformsBuffer.contents(), &u, MemoryLayout<FieldUniforms>.stride)
+    }
+}
+
+// MARK: - PerfProbe
+
+/// Frame-time and audio-to-photon measurement, off unless `HUE_PERF` is set.
+///
+///   HUE_PERF=30 HUE_PERF_OUT=/tmp/hue-perf.json open -W Hue.app
+///
+/// runs for 30 seconds of capture, writes a JSON summary and quits. Three
+/// numbers, all from timestamps the OS already provides:
+///
+/// - **GPU time per frame**: `gpuEndTime - gpuStartTime` of each command buffer.
+/// - **Frame interval**: the gap between consecutive `presentedTime`s.
+/// - **Capture to photon**: the newest audio buffer's presentation timestamp
+///   (ScreenCaptureKit stamps it on the host clock) to the `presentedTime` of
+///   the first frame drawn from features that include it.
+///
+/// Capture to photon starts when ScreenCaptureKit receives the audio, which is
+/// before the speakers play it, so it overstates the lag a listener perceives
+/// by roughly the output device's latency. It does not include the mapper's
+/// deliberate smoothing (attack and release), which is a design choice, not lag.
+final class PerfProbe: @unchecked Sendable {
+    static let shared = PerfProbe()
+
+    let enabled: Bool
+    private let seconds: Double
+    private let outPath: String
+    private let lock = NSLock()
+    private var lastCapturePTS: Double = 0
+    private var lastDeliveryLag: Double = 0
+    private var gpuMs: [Double] = []
+    private var intervalMs: [Double] = []
+    private var photonMs: [Double] = []
+    private var deliveryMs: [Double] = []
+    private var lastPresented: Double = 0
+    private var started: Double = 0
+    private var done = false
+
+    private init() {
+        let env = ProcessInfo.processInfo.environment
+        if let s = env["HUE_PERF"], let d = Double(s), d > 0 {
+            enabled = true
+            seconds = d
+        } else {
+            enabled = false
+            seconds = 0
+        }
+        outPath = env["HUE_PERF_OUT"] ?? NSTemporaryDirectory() + "hue-perf.json"
+    }
+
+    /// Called on the capture queue after the processor has consumed the buffer.
+    func noteCapture(pts: CMTime) {
+        guard enabled, pts.isValid else { return }
+        let p = CMTimeGetSeconds(pts)
+        let now = CACurrentMediaTime()
+        lock.lock()
+        lastCapturePTS = p
+        lastDeliveryLag = now - p
+        if started > 0 { deliveryMs.append((now - p) * 1000) }
+        lock.unlock()
+    }
+
+    /// The capture timestamp the frame being encoded now was built from.
+    func captureForFrame() -> Double {
+        lock.lock(); defer { lock.unlock() }
+        return lastCapturePTS
+    }
+
+    func noteGPU(_ cb: MTLCommandBuffer) {
+        guard cb.gpuEndTime > cb.gpuStartTime else { return }
+        let ms = (cb.gpuEndTime - cb.gpuStartTime) * 1000
+        lock.lock()
+        if started > 0 { gpuMs.append(ms) }
+        lock.unlock()
+    }
+
+    func notePresented(_ presented: Double, capturePTS: Double) {
+        guard presented > 0 else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        if done { return }
+        // Start the clock at the first frame that carries real audio.
+        if started == 0 {
+            if capturePTS > 0 { started = presented }
+            lastPresented = presented
+            return
+        }
+        intervalMs.append((presented - lastPresented) * 1000)
+        lastPresented = presented
+        if capturePTS > 0 { photonMs.append((presented - capturePTS) * 1000) }
+        if presented - started >= seconds {
+            done = true
+            let report = summary()
+            DispatchQueue.main.async { [outPath] in
+                if let data = try? JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys]) {
+                    FileManager.default.createFile(atPath: outPath, contents: data)
+                }
+                print("[PerfProbe] wrote \(outPath)")
+                NSApplication.shared.terminate(nil)
+            }
+        }
+    }
+
+    private func summary() -> [String: Any] {
+        func stats(_ xs: [Double]) -> [String: Any] {
+            let s = xs.sorted()
+            func q(_ p: Double) -> Double {
+                guard !s.isEmpty else { return 0 }
+                let i = min(s.count - 1, Int((p * Double(s.count - 1)).rounded()))
+                return (s[i] * 100).rounded() / 100
+            }
+            return ["n": s.count, "p50": q(0.5), "p95": q(0.95), "p99": q(0.99), "max": q(1)]
+        }
+        let longFrames = intervalMs.filter { $0 > 1000.0 / 60.0 * 1.5 }.count
+        return [
+            "seconds": seconds,
+            "gpu_ms": stats(gpuMs),
+            "frame_interval_ms": stats(intervalMs),
+            "frames_over_25ms": longFrames,
+            "capture_to_photon_ms": stats(photonMs),
+            "capture_delivery_ms": stats(deliveryMs),
+        ]
     }
 }

@@ -194,6 +194,7 @@ extension AudioCaptureManager: SCStreamOutput {
         // keeps FFT/DSP work off the main thread; see `onAudioSamples`'s doc
         // comment and `AudioProcessor`'s "not main thread" class comment.
         onAudioSamples?(mono)
+        PerfProbe.shared.noteCapture(pts: sampleBuffer.presentationTimeStamp)
     }
 
     /// Extracts a mono Float32 signal from a captured audio `CMSampleBuffer`,
